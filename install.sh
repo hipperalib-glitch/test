@@ -1,275 +1,281 @@
 
 #!/usr/bin/env bash
 #
-# Artix Linux Base - OpenRC Automated Installer
-# Target: Virtual Machines (UEFI / BIOS)
-# Filesystem: ext4
+# Hyprland installer for Void Linux
+# Package manager: XBPS
+# Repository: Black Hole
 #
 
 set -Eeuo pipefail
 
-MOUNT="/mnt"
-TIMEZONE="America/Sao_Paulo"
-LOCALE="pt_BR.UTF-8"
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+readonly REPO_URL="https://mirror.black-hole.dev/$(xbps-uhelper arch)"
+readonly REPO_FILE="/etc/xbps.d/00-blackhole-hyprland.conf"
 
 log() {
-    echo -e "${GREEN}[INSTALL]${NC} $*"
+    printf '\033[1;32m[INFO]\033[0m %s\n' "$*"
 }
 
 warn() {
-    echo -e "${YELLOW}[WARNING]${NC} $*"
+    printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2
 }
 
-error() {
-    echo -e "${RED}[ERROR]${NC} $*" >&2
+die() {
+    printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2
     exit 1
 }
 
-[[ $EUID -eq 0 ]] || error "Execute como root."
+trap 'die "Falha na linha $LINENO. Verifique a mensagem acima."' ERR
 
-for cmd in lsblk sfdisk mkfs.ext4 wipefs basestrap fstabgen artix-chroot; do
-    command -v "$cmd" >/dev/null || error "Ferramenta ausente: $cmd"
-done
+# --------------------------------------------------
+# Root verification
+# --------------------------------------------------
 
-echo
-echo "======================================"
-echo "     ARTIX LINUX - OPENRC INSTALLER"
-echo "======================================"
-echo
+[[ $EUID -eq 0 ]] || die "Execute como root: sudo bash install.sh"
 
-# Detect firmware
-if [[ -d /sys/firmware/efi ]]; then
-    BOOT_MODE="UEFI"
+# --------------------------------------------------
+# Distribution verification
+# --------------------------------------------------
+
+[[ -r /etc/os-release ]] || die "Não foi possível identificar o sistema."
+
+# shellcheck disable=SC1091
+source /etc/os-release
+
+[[ "${ID:-}" == "void" ]] || die "Este script é exclusivo do Void Linux."
+
+command -v xbps-install >/dev/null 2>&1 || die "XBPS não encontrado."
+command -v xbps-uhelper >/dev/null 2>&1 || die "xbps-uhelper não encontrado."
+
+# --------------------------------------------------
+# Architecture verification
+# --------------------------------------------------
+
+ARCH="$(xbps-uhelper arch)"
+
+case "$ARCH" in
+    x86_64|x86_64-musl|aarch64|aarch64-musl)
+        log "Arquitetura detectada: $ARCH"
+        ;;
+    *)
+        die "Arquitetura não contemplada pelo instalador: $ARCH"
+        ;;
+esac
+
+# --------------------------------------------------
+# User detection
+# --------------------------------------------------
+
+TARGET_USER="${SUDO_USER:-}"
+
+if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
+    read -r -p "Digite o nome do usuário que utilizará o Hyprland: " TARGET_USER
+fi
+
+id "$TARGET_USER" >/dev/null 2>&1 ||
+    die "Usuário '$TARGET_USER' não existe."
+
+USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+
+[[ -n "$USER_HOME" && -d "$USER_HOME" ]] ||
+    die "Diretório pessoal do usuário não encontrado."
+
+log "Usuário selecionado: $TARGET_USER"
+
+# --------------------------------------------------
+# Repository configuration
+# --------------------------------------------------
+
+install -d -m 0755 /etc/xbps.d
+
+if [[ ! -f "$REPO_FILE" ]]; then
+    printf 'repository=%s\n' "$REPO_URL" > "$REPO_FILE"
+    chmod 0644 "$REPO_FILE"
+    log "Repositório Black Hole configurado."
 else
-    BOOT_MODE="BIOS"
+    log "Configuração do repositório já existe."
 fi
 
-log "Firmware detectado: $BOOT_MODE"
+# --------------------------------------------------
+# Repository synchronization
+# --------------------------------------------------
 
-# List disks
-echo
-echo "Discos disponíveis:"
-lsblk -d -o NAME,SIZE,MODEL,TYPE
+log "Sincronizando os repositórios XBPS..."
 
-echo
-read -rp "Disco de destino (ex: /dev/sda): " DISK
+# Não usar -y aqui: uma nova chave de assinatura
+# pode exigir confirmação explícita do usuário.
+xbps-install -S
 
-[[ -b "$DISK" ]] || error "Disco inválido."
+# --------------------------------------------------
+# Package installation
+# --------------------------------------------------
 
-[[ "$(lsblk -dn -o TYPE "$DISK")" == "disk" ]] ||
-    error "Selecione um disco inteiro, não uma partição."
+PACKAGES=(
+    hyprland
+    xdg-desktop-portal-hyprland
+    xdg-desktop-portal-gtk
 
-# Ensure no mounted partitions on target
-if lsblk -nrpo MOUNTPOINT "$DISK" | grep -q '/'; then
-    error "O disco possui partições montadas."
-fi
+    dbus
+    polkit
 
-echo
-warn "TODOS OS DADOS DO DISCO $DISK SERÃO APAGADOS!"
-read -rp "Digite APAGAR para continuar: " CONFIRM
+    pipewire
+    wireplumber
 
-[[ "$CONFIRM" == "APAGAR" ]] || error "Instalação cancelada."
+    kitty
+    waybar
+    wofi
 
-# User configuration
-echo
-read -rp "Hostname [artix-vm]: " HOSTNAME
-HOSTNAME="${HOSTNAME:-artix-vm}"
+    grim
+    slurp
+    wl-clipboard
 
-read -rp "Nome do usuário: " USERNAME
-[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] ||
-    error "Nome de usuário inválido."
+    brightnessctl
+    playerctl
+    pavucontrol
 
-# Determine partition naming
-if [[ "$DISK" =~ [0-9]$ ]]; then
-    PART="${DISK}p"
-else
-    PART="$DISK"
-fi
+    fontconfig
+    noto-fonts-ttf
+    noto-fonts-emoji
 
-log "Preparando disco..."
+    git
+    curl
+    wget
+    unzip
+)
 
-umount -R "$MOUNT" 2>/dev/null || true
-wipefs -af "$DISK"
+log "Instalando Hyprland e dependências..."
 
-# Automatic GPT partitioning
-if [[ "$BOOT_MODE" == "UEFI" ]]; then
+xbps-install -y "${PACKAGES[@]}"
 
-    log "Criando partições UEFI..."
+# --------------------------------------------------
+# Hyprland configuration
+# --------------------------------------------------
 
-    sfdisk --wipe always --wipe-partitions always "$DISK" <<EOF
-label: gpt
-,512M,U
-,,L
+HYPR_DIR="$USER_HOME/.config/hypr"
+HYPR_CONF="$HYPR_DIR/hyprland.conf"
+
+install -d -m 0755 -o "$TARGET_USER" -g "$(id -gn "$TARGET_USER")" "$HYPR_DIR"
+
+if [[ ! -e "$HYPR_CONF" ]]; then
+    cat > "$HYPR_CONF" <<'EOF'
+# Hyprland configuration
+# Void Linux
+
+monitor = ,preferred,auto,1
+
+$mainMod = SUPER
+$terminal = kitty
+$fileManager = kitty
+$menu = wofi --show drun
+
+# Environment
+env = XCURSOR_SIZE,24
+env = QT_QPA_PLATFORM,wayland
+
+# Applications
+exec-once = waybar
+
+# Keybindings
+bind = $mainMod, RETURN, exec, $terminal
+bind = $mainMod, D, exec, $menu
+bind = $mainMod, Q, killactive
+bind = $mainMod, M, exit
+bind = $mainMod, E, exec, $fileManager
+bind = $mainMod, V, togglefloating
+bind = $mainMod, F, fullscreen
+
+# Focus movement
+bind = $mainMod, LEFT, movefocus, l
+bind = $mainMod, RIGHT, movefocus, r
+bind = $mainMod, UP, movefocus, u
+bind = $mainMod, DOWN, movefocus, d
+
+# Workspace
+bind = $mainMod, 1, workspace, 1
+bind = $mainMod, 2, workspace, 2
+bind = $mainMod, 3, workspace, 3
+bind = $mainMod, 4, workspace, 4
+
+# Move windows
+bind = $mainMod SHIFT, 1, movetoworkspace, 1
+bind = $mainMod SHIFT, 2, movetoworkspace, 2
+bind = $mainMod SHIFT, 3, movetoworkspace, 3
+bind = $mainMod SHIFT, 4, movetoworkspace, 4
+
+# Mouse
+bindm = $mainMod, mouse:272, movewindow
+bindm = $mainMod, mouse:273, resizewindow
+
+# Appearance
+general {
+    gaps_in = 5
+    gaps_out = 10
+    border_size = 2
+
+    col.active_border = rgba(89b4faff)
+    col.inactive_border = rgba(45475aff)
+
+    layout = dwindle
+}
+
+decoration {
+    rounding = 10
+
+    blur {
+        enabled = true
+        size = 5
+        passes = 2
+    }
+}
+
+animations {
+    enabled = true
+}
+
+input {
+    kb_layout = br
+    follow_mouse = 1
+    touchpad {
+        natural_scroll = true
+    }
+}
+
+dwindle {
+    pseudotile = true
+    preserve_split = true
+}
+
+misc {
+    disable_hyprland_logo = true
+}
 EOF
 
-    EFI="${PART}1"
-    ROOT="${PART}2"
+    chown "$TARGET_USER:$(id -gn "$TARGET_USER")" "$HYPR_CONF"
+    chmod 0644 "$HYPR_CONF"
 
+    log "Configuração inicial criada."
 else
-
-    log "Criando partições BIOS..."
-
-    sfdisk --wipe always --wipe-partitions always "$DISK" <<EOF
-label: gpt
-,2M,21686148-6449-6e6f-744e-656564454649
-,,L
-EOF
-
-    ROOT="${PART}2"
-
+    warn "Configuração existente preservada: $HYPR_CONF"
 fi
 
-udevadm settle
-sleep 2
+# --------------------------------------------------
+# Final verification
+# --------------------------------------------------
 
-# Format partitions
-log "Formatando partições..."
-
-if [[ "$BOOT_MODE" == "UEFI" ]]; then
-    mkfs.fat -F32 "$EFI"
-fi
-
-mkfs.ext4 -F -L ARTIX_ROOT "$ROOT"
-
-# Mount filesystem
-log "Montando sistema..."
-
-mkdir -p "$MOUNT"
-mount "$ROOT" "$MOUNT"
-
-if [[ "$BOOT_MODE" == "UEFI" ]]; then
-    mkdir -p "$MOUNT/boot"
-    mount "$EFI" "$MOUNT/boot"
-fi
-
-# Network check
-log "Verificando conexão com a internet..."
-
-if ! ping -c 2 -W 3 artixlinux.org >/dev/null 2>&1; then
-    error "Sem conexão com a internet. Configure a rede e execute novamente."
-fi
-
-# Install base
-log "Instalando sistema base OpenRC..."
-
-basestrap "$MOUNT" \
-    base \
-    base-devel \
-    openrc \
-    elogind-openrc \
-    linux \
-    linux-firmware \
-    grub \
-    efibootmgr \
-    dosfstools \
-    e2fsprogs \
-    networkmanager \
-    sudo \
-    nano
-
-# Generate fstab
-log "Gerando fstab..."
-
-fstabgen -U "$MOUNT" > "$MOUNT/etc/fstab"
-
-# System configuration
-log "Configurando hostname, locale e timezone..."
-
-echo "$HOSTNAME" > "$MOUNT/etc/hostname"
-
-cat > "$MOUNT/etc/hosts" <<EOF
-127.0.0.1 localhost
-::1 localhost
-127.0.1.1 $HOSTNAME.localdomain $HOSTNAME
-EOF
-
-ln -sf "/usr/share/zoneinfo/$TIMEZONE" \
-    "$MOUNT/etc/localtime"
-
-echo "LANG=$LOCALE" > "$MOUNT/etc/locale.conf"
-
-sed -i "s/^#${LOCALE} UTF-8/${LOCALE} UTF-8/" \
-    "$MOUNT/etc/locale.gen"
-
-# Configure keyboard
-echo "KEYMAP=br-abnt2" > "$MOUNT/etc/vconsole.conf"
-
-# Configure GRUB
-log "Instalando bootloader..."
-
-if [[ "$BOOT_MODE" == "UEFI" ]]; then
-
-    artix-chroot "$MOUNT" grub-install \
-        --target=x86_64-efi \
-        --efi-directory=/boot \
-        --bootloader-id=Artix \
-        --removable
-
+if xbps-query -l | grep -q '^ii hyprland-'; then
+    log "Hyprland instalado com sucesso!"
 else
-
-    artix-chroot "$MOUNT" grub-install \
-        --target=i386-pc \
-        "$DISK"
-
+    die "Não foi possível confirmar a instalação do Hyprland."
 fi
 
-artix-chroot "$MOUNT" grub-mkconfig \
-    -o /boot/grub/grub.cfg
-
-# Locale generation
-artix-chroot "$MOUNT" locale-gen
-
-# Configure services
-log "Configurando serviços OpenRC..."
-
-artix-chroot "$MOUNT" rc-update add NetworkManager default || true
-artix-chroot "$MOUNT" rc-update add dbus default || true
-
-# User configuration
-log "Configurando senhas..."
-
-echo
-echo "Defina a senha do ROOT:"
-artix-chroot "$MOUNT" passwd
-
-log "Criando usuário $USERNAME..."
-
-artix-chroot "$MOUNT" useradd \
-    -m -G wheel -s /bin/bash "$USERNAME"
-
-echo
-echo "Defina a senha de $USERNAME:"
-artix-chroot "$MOUNT" passwd "$USERNAME"
-
-# Enable sudo for wheel
-sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' \
-    "$MOUNT/etc/sudoers"
-
-# Finish
-log "Instalação concluída!"
-
-echo
-echo "======================================"
-echo "        ARTIX INSTALADO!"
-echo "======================================"
-echo
-echo "Hostname: $HOSTNAME"
-echo "Usuário:  $USERNAME"
-echo "Firmware: $BOOT_MODE"
-echo "Disco:    $DISK"
-echo
-echo "Remova a ISO da VM antes do próximo boot."
-echo
-
-read -rp "Deseja desmontar e reiniciar? [s/N]: " REBOOT
-
-if [[ "$REBOOT" =~ ^[Ss]$ ]]; then
-    sync
-    umount -R "$MOUNT"
-    reboot
-fi
+printf '\n'
+printf '\033[1;32m========================================\033[0m\n'
+printf '\033[1;32m       HYPRLAND INSTALADO!\033[0m\n'
+printf '\033[1;32m========================================\033[0m\n'
+printf '\n'
+printf 'Usuário: %s\n' "$TARGET_USER"
+printf 'Arquitetura: %s\n' "$ARCH"
+printf 'Configuração: %s\n' "$HYPR_CONF"
+printf '\n'
+printf 'Para iniciar, faça login no TTY como %s e execute:\n' "$TARGET_USER"
+printf '  dbus-run-session Hyprland\n'
+printf '\n'
